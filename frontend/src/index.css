@@ -1,0 +1,59 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-slate-950 text-slate-100;
+  }
+}
+
+/* 玻璃透光背景 (Glassmorphism) */
+.glass-panel {
+  background: rgba(22, 35, 59, 0.45);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.glass-card {
+  background: rgba(30, 41, 59, 0.3);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.glass-card:hover {
+  border-color: rgba(98, 142, 201, 0.3);
+  box-shadow: 0 0 20px rgba(62, 112, 176, 0.15);
+  transform: translateY(-2px);
+}
+
+/* 霓虹發光文字與發光條 */
+.neon-glow {
+  text-shadow: 0 0 10px rgba(98, 142, 201, 0.4);
+}
+
+.neon-border {
+  box-shadow: 0 0 15px rgba(62, 112, 176, 0.2);
+}
+
+/* 自定義精緻滾動條 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.6);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(99, 102, 241, 0.2);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(99, 102, 241, 0.4);
+}
