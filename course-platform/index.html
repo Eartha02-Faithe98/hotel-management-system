@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>課程筆記平台 · CourseDeck</title>
+  <meta name="description" content="課程檔案整理與筆記管理的網頁平台" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="stylesheet" href="css/styles.css" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📚</text></svg>" />
+</head>
+<body>
+  <div id="app">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-logo">📚</span>
+        <div class="brand-text">
+          <strong>CourseDeck</strong>
+          <small>課程筆記平台</small>
+        </div>
+      </div>
+
+      <nav class="nav" id="nav">
+        <button class="nav-item" data-view="dashboard"><span class="nav-icon">🏠</span> 總覽</button>
+        <button class="nav-item" data-view="courses"><span class="nav-icon">📚</span> 我的課程</button>
+        <button class="nav-item" data-view="notes"><span class="nav-icon">📝</span> 全部筆記</button>
+        <button class="nav-item" data-view="files"><span class="nav-icon">📁</span> 全部檔案</button>
+      </nav>
+
+      <div class="sidebar-section">
+        <div class="sidebar-section-title">課程</div>
+        <div id="course-list" class="course-list"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="theme-toggle" class="ghost-btn" title="切換主題">🌗 主題</button>
+        <button id="export-btn" class="ghost-btn" title="匯出資料">⬇ 匯出</button>
+        <button id="import-btn" class="ghost-btn" title="匯入資料">⬆ 匯入</button>
+        <input type="file" id="import-file" accept="application/json" hidden />
+      </div>
+    </aside>
+
+    <!-- Main -->
+    <main class="main">
+      <header class="topbar">
+        <div class="search-box">
+          <span class="search-icon">🔍</span>
+          <input type="search" id="global-search" placeholder="搜尋課程、筆記、檔案…" autocomplete="off" />
+        </div>
+        <div class="topbar-actions">
+          <button id="quick-note" class="primary-btn">＋ 新筆記</button>
+          <button id="quick-course" class="primary-btn outline">＋ 新課程</button>
+        </div>
+      </header>
+
+      <section id="view" class="view"></section>
+    </main>
+  </div>
+
+  <!-- Modal host -->
+  <div id="modal-root"></div>
+  <div id="toast-root"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

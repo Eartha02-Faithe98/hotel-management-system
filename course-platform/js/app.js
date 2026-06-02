@@ -1,0 +1,665 @@
+/* ============================================================
+   app.js — CourseDeck 主程式
+   負責路由 (hash router)、各視圖渲染、與全域事件綁定。
+   ============================================================ */
+
+import * as store from "./store.js";
+import { renderMarkdown } from "./markdown.js";
+import { el, escapeHtml, openModal, closeModal, confirmDialog, toast, emptyState } from "./ui.js";
+
+const viewEl = document.getElementById("view");
+
+/* ============================================================
+   路由
+   #/dashboard | #/courses | #/notes | #/files
+   #/course/:id | #/note/:id | #/file/:id
+   ============================================================ */
+const routes = {
+  dashboard: renderDashboard,
+  courses: renderCourses,
+  notes: () => renderNotesList(null),
+  files: () => renderFilesList(null),
+  course: renderCourseDetail,
+  note: renderNoteEditor,
+};
+
+function parseHash() {
+  const raw = location.hash.replace(/^#\/?/, "") || "dashboard";
+  const [name, param] = raw.split("/");
+  return { name, param };
+}
+
+async function router() {
+  const { name, param } = parseHash();
+  const fn = routes[name] || renderDashboard;
+  highlightNav(name);
+  viewEl.innerHTML = "";
+  try {
+    await fn(param);
+  } catch (err) {
+    console.error(err);
+    viewEl.appendChild(emptyState("⚠️", "發生錯誤", err.message));
+  }
+  viewEl.scrollTop = 0;
+}
+
+function go(hash) { location.hash = hash; }
+
+function highlightNav(name) {
+  document.querySelectorAll(".nav-item").forEach((b) => {
+    b.classList.toggle("active", b.dataset.view === name);
+  });
+}
+
+/* ============================================================
+   側欄課程清單
+   ============================================================ */
+async function refreshSidebar() {
+  const [courses, counts] = await Promise.all([store.listCourses(), store.courseCounts()]);
+  const list = document.getElementById("course-list");
+  list.innerHTML = "";
+  const { param } = parseHash();
+  if (!courses.length) {
+    list.appendChild(el("div", { style: "padding:8px 12px;color:var(--text-mute);font-size:12.5px" }, "尚無課程"));
+    return;
+  }
+  courses.forEach((c) => {
+    const cnt = counts[c.id] || { notes: 0, files: 0 };
+    list.appendChild(el("button", {
+      class: "course-pill" + (param === c.id ? " active" : ""),
+      onclick: () => go(`#/course/${c.id}`),
+    }, [
+      el("span", { class: "course-dot", style: `background:${c.color}` }),
+      el("span", { class: "name" }, c.name),
+      el("span", { class: "count" }, String(cnt.notes + cnt.files)),
+    ]));
+  });
+}
+
+/* ============================================================
+   視圖：總覽 Dashboard
+   ============================================================ */
+async function renderDashboard() {
+  const [s, courses, counts, recentNotes] = await Promise.all([
+    store.stats(), store.listCourses(), store.courseCounts(), store.listNotes(null),
+  ]);
+
+  viewEl.appendChild(el("div", { class: "page-head" }, [
+    el("div", {}, [
+      el("h1", {}, "總覽"),
+      el("p", {}, "你的課程、筆記與檔案一覽"),
+    ]),
+  ]));
+
+  // 統計卡
+  const statDefs = [
+    { icon: "📚", value: s.courses, label: "課程" },
+    { icon: "📝", value: s.notes, label: "筆記" },
+    { icon: "📁", value: s.files, label: "檔案" },
+    { icon: "💾", value: store.formatSize(s.totalSize), label: "檔案總大小" },
+  ];
+  viewEl.appendChild(el("div", { class: "grid grid-stats", style: "margin-bottom:28px" },
+    statDefs.map((d) => el("div", { class: "card stat-card" }, [
+      el("span", { class: "stat-icon" }, d.icon),
+      el("div", { class: "stat-value" }, String(d.value)),
+      el("div", { class: "stat-label" }, d.label),
+    ]))));
+
+  // 課程區
+  viewEl.appendChild(sectionTitle("我的課程", "查看全部", () => go("#/courses")));
+  if (!courses.length) {
+    viewEl.appendChild(emptyState("📚", "還沒有任何課程", "點右上角「＋ 新課程」開始建立"));
+  } else {
+    viewEl.appendChild(el("div", { class: "grid grid-cards", style: "margin-bottom:30px" },
+      courses.slice(0, 6).map((c) => courseCard(c, counts[c.id] || { notes: 0, files: 0 }))));
+  }
+
+  // 最近筆記
+  viewEl.appendChild(sectionTitle("最近筆記", "查看全部", () => go("#/notes")));
+  if (!recentNotes.length) {
+    viewEl.appendChild(emptyState("📝", "還沒有任何筆記", "點右上角「＋ 新筆記」開始記錄"));
+  } else {
+    const courseMap = Object.fromEntries(courses.map((c) => [c.id, c]));
+    viewEl.appendChild(el("div", { class: "list" },
+      recentNotes.slice(0, 6).map((n) => noteRow(n, courseMap[n.courseId]))));
+  }
+}
+
+function sectionTitle(title, actionText, onAction) {
+  return el("div", { class: "page-head", style: "margin-bottom:14px" }, [
+    el("h1", { style: "font-size:18px" }, title),
+    actionText ? el("a", { class: "breadcrumb", style: "margin:0", onclick: onAction }, actionText + " →") : null,
+  ]);
+}
+
+/* ============================================================
+   視圖：課程列表
+   ============================================================ */
+async function renderCourses() {
+  const [courses, counts] = await Promise.all([store.listCourses(), store.courseCounts()]);
+  viewEl.appendChild(el("div", { class: "page-head" }, [
+    el("div", {}, [el("h1", {}, "我的課程"), el("p", {}, `共 ${courses.length} 門課程`)]),
+    el("button", { class: "primary-btn", onclick: () => openCourseModal() }, "＋ 新課程"),
+  ]));
+  if (!courses.length) {
+    viewEl.appendChild(emptyState("📚", "還沒有任何課程", "建立你的第一門課程,開始整理檔案與筆記"));
+    return;
+  }
+  viewEl.appendChild(el("div", { class: "grid grid-cards" },
+    courses.map((c) => courseCard(c, counts[c.id] || { notes: 0, files: 0 }))));
+}
+
+function courseCard(c, cnt) {
+  return el("div", { class: "card course-card clickable", onclick: () => go(`#/course/${c.id}`) }, [
+    el("div", { class: "course-card-head" }, [
+      el("span", { class: "dot", style: `background:${c.color}` }),
+      el("span", { class: "title" }, c.name),
+    ]),
+    el("div", { class: "meta" },
+      [c.instructor && `👤 ${c.instructor}`, c.semester && `📅 ${c.semester}`].filter(Boolean).join("　") || "—"),
+    el("div", { class: "stats-row" }, [
+      el("span", { html: `📝 <b>${cnt.notes}</b> 筆記` }),
+      el("span", { html: `📁 <b>${cnt.files}</b> 檔案` }),
+    ]),
+  ]);
+}
+
+/* ============================================================
+   視圖：課程詳情（筆記 / 檔案 分頁）
+   ============================================================ */
+async function renderCourseDetail(id) {
+  const course = await store.getCourse(id);
+  if (!course) { viewEl.appendChild(emptyState("🔍", "找不到課程", "")); return; }
+
+  viewEl.appendChild(el("a", { class: "breadcrumb", onclick: () => go("#/courses") }, "← 返回課程列表"));
+  viewEl.appendChild(el("div", { class: "page-head" }, [
+    el("div", {}, [
+      el("div", { class: "detail-head" }, [
+        el("span", { class: "big-dot", style: `background:${course.color}` }),
+        el("h1", {}, course.name),
+      ]),
+      el("p", {}, [course.instructor && `👤 ${course.instructor}`, course.semester && `📅 ${course.semester}`]
+        .filter(Boolean).join("　") || "—"),
+      course.description ? el("p", { style: "margin-top:8px;color:var(--text-soft)" }, course.description) : null,
+    ]),
+    el("div", { style: "display:flex;gap:8px" }, [
+      el("button", { class: "icon-btn", title: "編輯課程", onclick: () => openCourseModal(course) }, "✏️"),
+      el("button", { class: "icon-btn danger", title: "刪除課程", onclick: () => removeCourse(course) }, "🗑"),
+    ]),
+  ]));
+
+  // 分頁
+  const tabBar = el("div", { class: "tabs" });
+  const tabContent = el("div", {});
+  const tabs = [
+    { key: "notes", label: "📝 筆記", render: () => renderNotesList(course.id, tabContent, course) },
+    { key: "files", label: "📁 檔案", render: () => renderFilesList(course.id, tabContent, course) },
+  ];
+  tabs.forEach((t, idx) => {
+    const btn = el("button", { class: "tab" + (idx === 0 ? " active" : ""), onclick: () => {
+      tabBar.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      t.render();
+    } }, t.label);
+    tabBar.appendChild(btn);
+  });
+  viewEl.appendChild(tabBar);
+  viewEl.appendChild(tabContent);
+  tabs[0].render();
+}
+
+/* ============================================================
+   筆記列表（可用於課程內或全域）
+   ============================================================ */
+async function renderNotesList(courseId, container, course) {
+  const target = container || viewEl;
+  if (!container) {
+    target.appendChild(el("div", { class: "page-head" }, [
+      el("div", {}, [el("h1", {}, "全部筆記"), el("p", {}, "跨課程的所有筆記")]),
+      el("button", { class: "primary-btn", onclick: () => openNoteModal({ courseId }) }, "＋ 新筆記"),
+    ]));
+  } else {
+    target.innerHTML = "";
+    target.appendChild(el("div", { style: "display:flex;justify-content:flex-end;margin-bottom:14px" }, [
+      el("button", { class: "primary-btn", onclick: () => openNoteModal({ courseId }) }, "＋ 新筆記"),
+    ]));
+  }
+
+  const [notes, courses] = await Promise.all([store.listNotes(courseId), store.listCourses()]);
+  const courseMap = Object.fromEntries(courses.map((c) => [c.id, c]));
+  if (!notes.length) {
+    target.appendChild(emptyState("📝", "還沒有任何筆記", "建立第一則筆記,支援 Markdown 語法"));
+    return;
+  }
+  target.appendChild(el("div", { class: "list" },
+    notes.map((n) => noteRow(n, courseMap[n.courseId]))));
+}
+
+function noteRow(n, course) {
+  const sub = [
+    course ? `📚 ${course.name}` : "未分類",
+    store.relativeDate(n.updatedAt),
+    (n.tags || []).length ? n.tags.map((t) => `#${t}`).join(" ") : null,
+  ].filter(Boolean).join("　·　");
+  return el("div", { class: "list-row", onclick: () => go(`#/note/${n.id}`) }, [
+    el("span", { class: "row-icon" }, "📝"),
+    el("div", { class: "row-main" }, [
+      el("div", { class: "row-title" }, n.title),
+      el("div", { class: "row-sub" }, sub),
+    ]),
+    el("div", { class: "row-actions" }, [
+      el("button", { class: "icon-btn danger", title: "刪除", onclick: (e) => { e.stopPropagation(); removeNote(n); } }, "🗑"),
+    ]),
+  ]);
+}
+
+/* ============================================================
+   檔案列表
+   ============================================================ */
+async function renderFilesList(courseId, container, course) {
+  const target = container || viewEl;
+  target.innerHTML = container ? "" : target.innerHTML;
+  if (!container) {
+    target.appendChild(el("div", { class: "page-head" }, [
+      el("div", {}, [el("h1", {}, "全部檔案"), el("p", {}, "跨課程的所有檔案")]),
+    ]));
+  }
+
+  // 上傳區（僅課程內顯示，全域檔案視圖唯讀瀏覽）
+  if (courseId) {
+    const input = el("input", { type: "file", multiple: true, hidden: true,
+      onchange: (e) => handleUpload(courseId, e.target.files, () => renderFilesList(courseId, container, course)) });
+    const dz = el("div", { class: "dropzone", onclick: () => input.click() }, [
+      el("span", { class: "dz-icon" }, "📤"),
+      el("div", {}, "點此選擇檔案,或將檔案拖曳到這裡上傳"),
+      input,
+    ]);
+    dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("drag"); });
+    dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault(); dz.classList.remove("drag");
+      handleUpload(courseId, e.dataTransfer.files, () => renderFilesList(courseId, container, course));
+    });
+    target.appendChild(dz);
+  }
+
+  const [files, courses] = await Promise.all([store.listFiles(courseId), store.listCourses()]);
+  const courseMap = Object.fromEntries(courses.map((c) => [c.id, c]));
+  if (!files.length) {
+    target.appendChild(emptyState("📁", "還沒有任何檔案", courseId ? "上傳課程講義、作業或參考資料" : "請至各課程頁面上傳檔案"));
+    return;
+  }
+  target.appendChild(el("div", { class: "list" }, files.map((f) => fileRow(f, courseMap[f.courseId]))));
+}
+
+function fileRow(f, course) {
+  const sub = [
+    course ? `📚 ${course.name}` : "未分類",
+    store.formatSize(f.size),
+    store.relativeDate(f.uploadedAt),
+  ].filter(Boolean).join("　·　");
+  return el("div", { class: "list-row", onclick: () => previewFile(f) }, [
+    el("span", { class: "row-icon" }, store.fileIcon(f.type, f.name)),
+    el("div", { class: "row-main" }, [
+      el("div", { class: "row-title" }, f.name),
+      el("div", { class: "row-sub" }, sub),
+    ]),
+    el("div", { class: "row-actions" }, [
+      el("button", { class: "icon-btn", title: "下載", onclick: (e) => { e.stopPropagation(); downloadFile(f); } }, "⬇"),
+      el("button", { class: "icon-btn danger", title: "刪除", onclick: (e) => { e.stopPropagation(); removeFile(f); } }, "🗑"),
+    ]),
+  ]);
+}
+
+async function handleUpload(courseId, fileList, after) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const MAX = 50 * 1024 * 1024; // 單檔上限 50MB
+  let ok = 0;
+  for (const file of files) {
+    if (file.size > MAX) { toast(`「${file.name}」超過 50MB,已略過`, "error"); continue; }
+    await store.addFile(courseId, file);
+    ok++;
+  }
+  if (ok) { toast(`已上傳 ${ok} 個檔案`, "success"); refreshSidebar(); }
+  after && after();
+}
+
+async function previewFile(f) {
+  const rec = await store.getFile(f.id);
+  const url = URL.createObjectURL(rec.blob);
+  let body;
+  if (rec.type.startsWith("image/")) {
+    body = el("img", { src: url, style: "max-width:100%;border-radius:8px;display:block;margin:0 auto" });
+  } else if (rec.type === "application/pdf") {
+    body = el("iframe", { src: url, style: "width:100%;height:64vh;border:none;border-radius:8px" });
+  } else if (rec.type.startsWith("video/")) {
+    body = el("video", { src: url, controls: "true", style: "max-width:100%;border-radius:8px" });
+  } else if (rec.type.startsWith("audio/")) {
+    body = el("audio", { src: url, controls: "true", style: "width:100%" });
+  } else if (rec.type.startsWith("text/") || /\.(txt|md|csv|json|js|py|html|css)$/i.test(rec.name)) {
+    const text = await rec.blob.text();
+    body = el("pre", { style: "max-height:64vh;overflow:auto;background:var(--surface-2);padding:14px;border-radius:8px;white-space:pre-wrap" },
+      text.slice(0, 50000));
+  } else {
+    body = el("div", { class: "empty" }, [
+      el("span", { class: "emoji" }, store.fileIcon(rec.type, rec.name)),
+      el("p", {}, "此檔案類型無法預覽,請下載後開啟"),
+    ]);
+  }
+  openModal({
+    title: rec.name, wide: true, body,
+    footer: [
+      el("button", { class: "btn", onclick: closeModal }, "關閉"),
+      el("button", { class: "btn primary", onclick: () => downloadFile(rec) }, "⬇ 下載"),
+    ],
+    onClose: () => URL.revokeObjectURL(url),
+  });
+}
+
+async function downloadFile(f) {
+  const rec = f.blob ? f : await store.getFile(f.id);
+  const url = URL.createObjectURL(rec.blob);
+  const a = el("a", { href: url, download: rec.name });
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/* ============================================================
+   筆記編輯器（全頁）
+   ============================================================ */
+async function renderNoteEditor(id) {
+  const [note, courses] = await Promise.all([store.getNote(id), store.listCourses()]);
+  if (!note) { viewEl.appendChild(emptyState("🔍", "找不到筆記", "")); return; }
+  const course = courses.find((c) => c.id === note.courseId);
+
+  viewEl.appendChild(el("a", { class: "breadcrumb",
+    onclick: () => go(course ? `#/course/${course.id}` : "#/notes") },
+    `← 返回${course ? course.name : "筆記列表"}`));
+
+  const titleInput = el("input", { value: note.title,
+    style: "font-size:24px;font-weight:700;border:none;background:transparent;width:100%;padding:4px 0;color:var(--text);outline:none" });
+
+  const textarea = el("textarea", { spellcheck: "false" }, note.body);
+  const preview = el("div", { class: "editor-preview md" });
+  const updatePreview = () => { preview.innerHTML = renderMarkdown(textarea.value); };
+  textarea.addEventListener("input", updatePreview);
+  updatePreview();
+
+  const tagsInput = el("input", { value: (note.tags || []).join(", "), placeholder: "標籤,以逗號分隔" });
+  const courseSelect = el("select", {},
+    [el("option", { value: "" }, "未分類課程"),
+     ...courses.map((c) => el("option", { value: c.id, ...(c.id === note.courseId ? { selected: "true" } : {}) }, c.name))]);
+
+  let dirty = false;
+  const markDirty = () => { dirty = true; statusEl.textContent = "● 未儲存"; statusEl.style.color = "var(--warning)"; };
+  [titleInput, textarea, tagsInput, courseSelect].forEach((i) => i.addEventListener("input", markDirty));
+
+  const statusEl = el("span", { style: "font-size:12.5px;color:var(--text-mute)" }, store.relativeDate(note.updatedAt) ? `已儲存 · ${store.relativeDate(note.updatedAt)}` : "");
+
+  const save = async () => {
+    const saved = await store.saveNote({
+      ...note, title: titleInput.value, body: textarea.value,
+      tags: store.parseTags(tagsInput.value), courseId: courseSelect.value || null,
+    });
+    Object.assign(note, saved);
+    dirty = false;
+    statusEl.textContent = "✓ 已儲存"; statusEl.style.color = "var(--success)";
+    toast("筆記已儲存", "success");
+    refreshSidebar();
+  };
+
+  // Ctrl/Cmd + S 儲存(綁在編輯區元素上,隨視圖重建一起釋放,避免事件累積)
+  const keyHandler = (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); save(); }
+  };
+  [titleInput, textarea, tagsInput].forEach((node) => node.addEventListener("keydown", keyHandler));
+
+  viewEl.appendChild(el("div", { class: "page-head", style: "margin-bottom:10px" }, [
+    titleInput,
+    el("div", { style: "display:flex;gap:8px;align-items:center" }, [
+      statusEl,
+      el("button", { class: "primary-btn", onclick: save }, "💾 儲存"),
+      el("button", { class: "icon-btn danger", title: "刪除", onclick: () => removeNote(note, true) }, "🗑"),
+    ]),
+  ]));
+
+  viewEl.appendChild(el("div", { class: "field-row", style: "margin-bottom:14px" }, [
+    el("div", { class: "field", style: "margin:0" }, [el("label", {}, "所屬課程"), courseSelect]),
+    el("div", { class: "field", style: "margin:0" }, [el("label", {}, "標籤"), tagsInput]),
+  ]));
+
+  viewEl.appendChild(el("div", { class: "editor-grid" }, [textarea, preview]));
+  viewEl.appendChild(el("p", { style: "color:var(--text-mute);font-size:12px;margin-top:10px" },
+    "💡 支援 Markdown:# 標題、**粗體**、清單、`程式碼`、表格、> 引用、- [ ] 待辦。按 Ctrl/⌘ + S 快速儲存。"));
+}
+
+/* ============================================================
+   Modal:課程表單
+   ============================================================ */
+function openCourseModal(course = null) {
+  const data = course || { color: store.COURSE_COLORS[0] };
+  const nameI = el("input", { value: data.name || "", placeholder: "例如:資料結構與演算法" });
+  const instI = el("input", { value: data.instructor || "", placeholder: "例如:王老師" });
+  const semI = el("input", { value: data.semester || "", placeholder: "例如:2026 春季" });
+  const descI = el("textarea", { placeholder: "課程簡介(選填)" }, data.description || "");
+
+  let selectedColor = data.color;
+  const swatches = el("div", { class: "color-swatches" }, store.COURSE_COLORS.map((c) =>
+    el("div", { class: "swatch" + (c === selectedColor ? " selected" : ""), style: `background:${c}`,
+      onclick: (e) => {
+        selectedColor = c;
+        swatches.querySelectorAll(".swatch").forEach((s) => s.classList.remove("selected"));
+        e.target.classList.add("selected");
+      } })));
+
+  const save = async () => {
+    if (!nameI.value.trim()) { toast("請輸入課程名稱", "error"); nameI.focus(); return; }
+    await store.saveCourse({ ...data, name: nameI.value, instructor: instI.value,
+      semester: semI.value, description: descI.value, color: selectedColor });
+    closeModal();
+    toast(course ? "課程已更新" : "課程已建立", "success");
+    refreshSidebar();
+    router();
+  };
+
+  openModal({
+    title: course ? "編輯課程" : "新增課程",
+    body: [
+      field("課程名稱 *", nameI),
+      el("div", { class: "field-row" }, [field("授課教師", instI), field("學期", semI)]),
+      field("課程簡介", descI),
+      field("代表色", swatches),
+    ],
+    footer: [
+      el("button", { class: "btn", onclick: closeModal }, "取消"),
+      el("button", { class: "btn primary", onclick: save }, "儲存"),
+    ],
+  });
+}
+
+/* ============================================================
+   Modal:新筆記
+   ============================================================ */
+async function openNoteModal({ courseId } = {}) {
+  const courses = await store.listCourses();
+  const titleI = el("input", { placeholder: "筆記標題" });
+  const courseSelect = el("select", {},
+    [el("option", { value: "" }, "未分類課程"),
+     ...courses.map((c) => el("option", { value: c.id, ...(c.id === courseId ? { selected: "true" } : {}) }, c.name))]);
+
+  const create = async () => {
+    const note = await store.saveNote({ title: titleI.value || "未命名筆記", courseId: courseSelect.value || null, body: "" });
+    closeModal();
+    refreshSidebar();
+    go(`#/note/${note.id}`);
+  };
+
+  openModal({
+    title: "新增筆記",
+    body: [field("標題", titleI), field("所屬課程", courseSelect)],
+    footer: [
+      el("button", { class: "btn", onclick: closeModal }, "取消"),
+      el("button", { class: "btn primary", onclick: create }, "建立並編輯"),
+    ],
+  });
+  titleI.addEventListener("keydown", (e) => { if (e.key === "Enter") create(); });
+}
+
+function field(label, input) {
+  return el("div", { class: "field" }, [el("label", {}, label), input]);
+}
+
+/* ============================================================
+   刪除動作
+   ============================================================ */
+async function removeCourse(course) {
+  const ok = await confirmDialog({
+    title: "刪除課程", danger: true, confirmText: "刪除",
+    message: `確定要刪除「${course.name}」嗎?該課程下的所有筆記與檔案也會一併刪除,此動作無法復原。`,
+  });
+  if (!ok) return;
+  await store.deleteCourse(course.id);
+  toast("課程已刪除", "success");
+  refreshSidebar();
+  go("#/courses");
+}
+
+async function removeNote(note, redirect = false) {
+  const ok = await confirmDialog({ title: "刪除筆記", danger: true, confirmText: "刪除",
+    message: `確定要刪除筆記「${note.title}」嗎?` });
+  if (!ok) return;
+  await store.deleteNote(note.id);
+  toast("筆記已刪除", "success");
+  refreshSidebar();
+  if (redirect) go(note.courseId ? `#/course/${note.courseId}` : "#/notes");
+  else router();
+}
+
+async function removeFile(f) {
+  const ok = await confirmDialog({ title: "刪除檔案", danger: true, confirmText: "刪除",
+    message: `確定要刪除檔案「${f.name}」嗎?` });
+  if (!ok) return;
+  await store.deleteFile(f.id);
+  toast("檔案已刪除", "success");
+  refreshSidebar();
+  router();
+}
+
+/* ============================================================
+   全域搜尋
+   ============================================================ */
+let searchTimer;
+function setupSearch() {
+  const input = document.getElementById("global-search");
+  input.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => runSearch(input.value), 200);
+  });
+}
+
+async function runSearch(q) {
+  if (!q.trim()) { router(); return; }
+  const res = await store.search(q);
+  const courses = await store.listCourses();
+  const courseMap = Object.fromEntries(courses.map((c) => [c.id, c]));
+  highlightNav(null);
+  viewEl.innerHTML = "";
+  viewEl.appendChild(el("div", { class: "page-head" }, [
+    el("div", {}, [el("h1", {}, "搜尋結果"),
+      el("p", {}, `關鍵字「${q}」· 找到 ${res.courses.length + res.notes.length + res.files.length} 筆`)]),
+  ]));
+
+  const total = res.courses.length + res.notes.length + res.files.length;
+  if (!total) { viewEl.appendChild(emptyState("🔍", "沒有符合的結果", "試試其他關鍵字")); return; }
+
+  if (res.courses.length) {
+    viewEl.appendChild(sectionTitle(`課程 (${res.courses.length})`));
+    viewEl.appendChild(el("div", { class: "grid grid-cards", style: "margin-bottom:24px" },
+      res.courses.map((c) => courseCard(c, { notes: 0, files: 0 }))));
+  }
+  if (res.notes.length) {
+    viewEl.appendChild(sectionTitle(`筆記 (${res.notes.length})`));
+    viewEl.appendChild(el("div", { class: "list", style: "margin-bottom:24px" },
+      res.notes.map((n) => noteRow(n, courseMap[n.courseId]))));
+  }
+  if (res.files.length) {
+    viewEl.appendChild(sectionTitle(`檔案 (${res.files.length})`));
+    viewEl.appendChild(el("div", { class: "list" }, res.files.map((f) => fileRow(f, courseMap[f.courseId]))));
+  }
+}
+
+/* ============================================================
+   匯出 / 匯入
+   ============================================================ */
+async function doExport() {
+  const data = await store.exportData();
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = el("a", { href: url, download: `coursedeck-backup-${new Date().toISOString().slice(0, 10)}.json` });
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast("資料已匯出", "success");
+}
+
+function doImport(file) {
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const payload = JSON.parse(reader.result);
+      const res = await store.importData(payload, { merge: true });
+      toast(`已匯入 ${res.courses} 課程、${res.notes} 筆記、${res.files} 檔案`, "success");
+      refreshSidebar();
+      router();
+    } catch (err) {
+      toast(err.message || "匯入失敗", "error");
+    }
+  };
+  reader.readAsText(file);
+}
+
+/* ============================================================
+   主題切換
+   ============================================================ */
+function setupTheme() {
+  const saved = localStorage.getItem("coursedeck-theme");
+  if (saved) document.documentElement.dataset.theme = saved;
+  document.getElementById("theme-toggle").addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem("coursedeck-theme", next);
+  });
+}
+
+/* ============================================================
+   啟動
+   ============================================================ */
+function init() {
+  setupTheme();
+  setupSearch();
+
+  document.querySelectorAll(".nav-item").forEach((b) =>
+    b.addEventListener("click", () => go("#/" + b.dataset.view)));
+  document.getElementById("quick-note").addEventListener("click", () => openNoteModal());
+  document.getElementById("quick-course").addEventListener("click", () => openCourseModal());
+  document.getElementById("export-btn").addEventListener("click", doExport);
+  document.getElementById("import-btn").addEventListener("click", () => document.getElementById("import-file").click());
+  document.getElementById("import-file").addEventListener("change", (e) => {
+    if (e.target.files[0]) doImport(e.target.files[0]);
+    e.target.value = "";
+  });
+
+  window.addEventListener("hashchange", () => {
+    const input = document.getElementById("global-search");
+    if (input.value) input.value = "";
+    router();
+    refreshSidebar();
+  });
+
+  refreshSidebar();
+  router();
+}
+
+init();
