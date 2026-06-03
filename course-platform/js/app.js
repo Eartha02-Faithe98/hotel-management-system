@@ -6,6 +6,7 @@
 import * as store from "./store.js";
 import { renderMarkdown } from "./markdown.js";
 import { el, escapeHtml, openModal, closeModal, confirmDialog, toast, emptyState } from "./ui.js";
+import * as sync from "./sync.js";
 
 const viewEl = document.getElementById("view");
 
@@ -19,6 +20,7 @@ const routes = {
   courses: renderCourses,
   notes: () => renderNotesList(null),
   files: () => renderFilesList(null),
+  calendar: renderCalendar,
   course: renderCourseDetail,
   note: renderNoteEditor,
 };
@@ -80,14 +82,16 @@ async function refreshSidebar() {
    視圖：總覽 Dashboard
    ============================================================ */
 async function renderDashboard() {
-  const [s, courses, counts, recentNotes] = await Promise.all([
+  const [s, courses, counts, recentNotes, upcoming] = await Promise.all([
     store.stats(), store.listCourses(), store.courseCounts(), store.listNotes(null),
+    store.upcomingAssignments(14),
   ]);
+  const courseMap = Object.fromEntries(courses.map((c) => [c.id, c]));
 
   viewEl.appendChild(el("div", { class: "page-head" }, [
     el("div", {}, [
       el("h1", {}, "總覽"),
-      el("p", {}, "你的課程、筆記與檔案一覽"),
+      el("p", {}, "你的課程、筆記、檔案與待辦一覽"),
     ]),
   ]));
 
@@ -96,7 +100,7 @@ async function renderDashboard() {
     { icon: "📚", value: s.courses, label: "課程" },
     { icon: "📝", value: s.notes, label: "筆記" },
     { icon: "📁", value: s.files, label: "檔案" },
-    { icon: "💾", value: store.formatSize(s.totalSize), label: "檔案總大小" },
+    { icon: "✅", value: s.pending, label: "待完成作業" },
   ];
   viewEl.appendChild(el("div", { class: "grid grid-stats", style: "margin-bottom:28px" },
     statDefs.map((d) => el("div", { class: "card stat-card" }, [
@@ -104,6 +108,13 @@ async function renderDashboard() {
       el("div", { class: "stat-value" }, String(d.value)),
       el("div", { class: "stat-label" }, d.label),
     ]))));
+
+  // 即將到期作業
+  if (upcoming.length) {
+    viewEl.appendChild(sectionTitle("即將到期 / 待辦作業", "查看行事曆", () => go("#/calendar")));
+    viewEl.appendChild(el("div", { class: "list", style: "margin-bottom:30px" },
+      upcoming.slice(0, 5).map((a) => assignmentRow(a, courseMap[a.courseId], () => router()))));
+  }
 
   // 課程區
   viewEl.appendChild(sectionTitle("我的課程", "查看全部", () => go("#/courses")));
@@ -194,6 +205,7 @@ async function renderCourseDetail(id) {
   const tabs = [
     { key: "notes", label: "📝 筆記", render: () => renderNotesList(course.id, tabContent, course) },
     { key: "files", label: "📁 檔案", render: () => renderFilesList(course.id, tabContent, course) },
+    { key: "assignments", label: "✅ 作業", render: () => renderAssignmentsList(course.id, tabContent, course) },
   ];
   tabs.forEach((t, idx) => {
     const btn = el("button", { class: "tab" + (idx === 0 ? " active" : ""), onclick: () => {
@@ -368,6 +380,197 @@ async function downloadFile(f) {
 }
 
 /* ============================================================
+   作業 / 行事曆
+   ============================================================ */
+function dueBadge(dueAt, done) {
+  if (!dueAt) return el("span", { class: "due-badge later" }, "無期限");
+  const diff = dueAt - Date.now();
+  const day = 86400000;
+  let cls = "later", text;
+  if (done) { cls = "later"; text = store.formatDate(dueAt).split(" ")[0]; }
+  else if (diff < 0) { cls = "overdue"; text = "已逾期 · " + store.formatDate(dueAt).split(" ")[0]; }
+  else if (diff < 3 * day) { cls = "soon"; text = relativeDue(dueAt); }
+  else { cls = "later"; text = store.formatDate(dueAt).split(" ")[0]; }
+  return el("span", { class: `due-badge ${cls}` }, text);
+}
+
+function relativeDue(dueAt) {
+  const diff = dueAt - Date.now();
+  const day = 86400000, hr = 3600000;
+  if (diff < hr) return "即將到期";
+  if (diff < day) return Math.ceil(diff / hr) + " 小時內";
+  return Math.ceil(diff / day) + " 天後到期";
+}
+
+function assignmentRow(a, course, after) {
+  const check = el("input", { type: "checkbox", class: "a-check", ...(a.done ? { checked: "true" } : {}),
+    onclick: async (e) => { e.stopPropagation(); await store.toggleAssignment(a.id); refreshSidebar(); after && after(); } });
+  const sub = [course ? `📚 ${course.name}` : "未分類", a.note].filter(Boolean).join("　·　");
+  return el("div", { class: "assignment-row" + (a.done ? " done" : ""), onclick: () => openAssignmentModal(a, after) }, [
+    check,
+    el("div", { class: "a-main" }, [
+      el("div", { class: "a-title" }, a.title),
+      sub ? el("div", { class: "a-sub" }, sub) : null,
+    ]),
+    dueBadge(a.dueAt, a.done),
+    el("button", { class: "icon-btn danger", title: "刪除", style: "flex-shrink:0",
+      onclick: async (e) => { e.stopPropagation();
+        if (await confirmDialog({ title: "刪除作業", danger: true, confirmText: "刪除", message: `確定刪除「${a.title}」?` })) {
+          await store.deleteAssignment(a.id); toast("作業已刪除", "success"); refreshSidebar(); after && after();
+        } } }, "🗑"),
+  ]);
+}
+
+async function renderAssignmentsList(courseId, container, course) {
+  const target = container || viewEl;
+  target.innerHTML = "";
+  target.appendChild(el("div", { style: "display:flex;justify-content:flex-end;margin-bottom:14px" }, [
+    el("button", { class: "primary-btn", onclick: () => openAssignmentModal({ courseId }, () => renderAssignmentsList(courseId, container, course)) }, "＋ 新作業"),
+  ]));
+  const [assignments, courses] = await Promise.all([store.listAssignments(courseId), store.listCourses()]);
+  const courseMap = Object.fromEntries(courses.map((c) => [c.id, c]));
+  if (!assignments.length) {
+    target.appendChild(emptyState("✅", "還沒有任何作業", "新增作業並設定截止日,系統會在總覽與行事曆提醒你"));
+    return;
+  }
+  const after = () => renderAssignmentsList(courseId, container, course);
+  const pending = assignments.filter((a) => !a.done);
+  const done = assignments.filter((a) => a.done);
+  if (pending.length) target.appendChild(el("div", { class: "list", style: "margin-bottom:18px" },
+    pending.map((a) => assignmentRow(a, courseMap[a.courseId], after))));
+  if (done.length) {
+    target.appendChild(el("div", { class: "sidebar-section-title", style: "padding-left:2px" }, `已完成 (${done.length})`));
+    target.appendChild(el("div", { class: "list" }, done.map((a) => assignmentRow(a, courseMap[a.courseId], after))));
+  }
+}
+
+function openAssignmentModal(data = {}, after) {
+  const editing = !!data.id;
+  const titleI = el("input", { value: data.title || "", placeholder: "例如:第三章習題" });
+  const noteI = el("input", { value: data.note || "", placeholder: "備註(選填)" });
+  // datetime-local 需要 yyyy-MM-ddThh:mm
+  const dueVal = data.dueAt ? toLocalInput(data.dueAt) : "";
+  const dueI = el("input", { type: "datetime-local", value: dueVal });
+
+  const courseSelect = el("select", {}, [el("option", { value: "" }, "未分類課程")]);
+  store.listCourses().then((courses) => {
+    courses.forEach((c) => courseSelect.appendChild(
+      el("option", { value: c.id, ...(c.id === data.courseId ? { selected: "true" } : {}) }, c.name)));
+  });
+
+  const save = async () => {
+    if (!titleI.value.trim()) { toast("請輸入作業名稱", "error"); titleI.focus(); return; }
+    await store.saveAssignment({
+      ...data, title: titleI.value, note: noteI.value,
+      courseId: courseSelect.value || null,
+      dueAt: dueI.value ? new Date(dueI.value).getTime() : null,
+    });
+    closeModal(); toast(editing ? "作業已更新" : "作業已新增", "success");
+    refreshSidebar(); after && after();
+  };
+
+  openModal({
+    title: editing ? "編輯作業" : "新增作業",
+    body: [
+      field("作業名稱 *", titleI),
+      el("div", { class: "field-row" }, [field("所屬課程", courseSelect), field("截止時間", dueI)]),
+      field("備註", noteI),
+    ],
+    footer: [
+      el("button", { class: "btn", onclick: closeModal }, "取消"),
+      el("button", { class: "btn primary", onclick: save }, "儲存"),
+    ],
+  });
+}
+
+function toLocalInput(ts) {
+  const d = new Date(ts - new Date().getTimezoneOffset() * 60000);
+  return d.toISOString().slice(0, 16);
+}
+
+/* ---- 行事曆視圖（月曆 + 作業清單） ---- */
+let calCursor = null; // { year, month }
+
+async function renderCalendar() {
+  const now = new Date();
+  if (!calCursor) calCursor = { year: now.getFullYear(), month: now.getMonth() };
+  const { year, month } = calCursor;
+
+  const [assignments, courses] = await Promise.all([store.listAssignments(null), store.listCourses()]);
+  const courseMap = Object.fromEntries(courses.map((c) => [c.id, c]));
+
+  viewEl.appendChild(el("div", { class: "page-head" }, [
+    el("div", {}, [el("h1", {}, "行事曆 / 作業"), el("p", {}, "掌握所有課程的作業與截止日")]),
+    el("button", { class: "primary-btn", onclick: () => openAssignmentModal({}, () => router()) }, "＋ 新作業"),
+  ]));
+
+  // 月曆工具列
+  const monthLabel = `${year} 年 ${month + 1} 月`;
+  const shift = (delta) => {
+    let m = month + delta, y = year;
+    if (m < 0) { m = 11; y--; } if (m > 11) { m = 0; y++; }
+    calCursor = { year: y, month: m }; router();
+  };
+  viewEl.appendChild(el("div", { class: "cal-head" }, [
+    el("div", { style: "display:flex;align-items:center;gap:10px" }, [
+      el("button", { class: "cal-toolbar-btn", onclick: () => shift(-1) }, "‹"),
+      el("span", { class: "cal-title" }, monthLabel),
+      el("button", { class: "cal-toolbar-btn", onclick: () => shift(1) }, "›"),
+      el("button", { class: "ghost-btn", style: "flex:none;padding:7px 12px", onclick: () => { calCursor = { year: now.getFullYear(), month: now.getMonth() }; router(); } }, "今天"),
+    ]),
+  ]));
+
+  // 依日期分組
+  const byDay = {};
+  assignments.forEach((a) => {
+    if (!a.dueAt) return;
+    const d = new Date(a.dueAt);
+    if (d.getFullYear() === year && d.getMonth() === month) {
+      const k = d.getDate();
+      (byDay[k] = byDay[k] || []).push(a);
+    }
+  });
+
+  const grid = el("div", { class: "cal-grid" });
+  ["日", "一", "二", "三", "四", "五", "六"].forEach((d) => grid.appendChild(el("div", { class: "cal-dow" }, d)));
+  const firstDow = new Date(year, month, 1).getDay();
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const todayStr = now.toDateString();
+
+  for (let i = 0; i < firstDow; i++) grid.appendChild(el("div", { class: "cal-cell muted" }));
+  for (let day = 1; day <= daysInMonth; day++) {
+    const cellDate = new Date(year, month, day);
+    const isToday = cellDate.toDateString() === todayStr;
+    const events = (byDay[day] || []).map((a) => {
+      const c = courseMap[a.courseId];
+      return el("div", { class: "cal-event" + (a.done ? " done" : ""),
+        style: `background:${c ? c.color : "var(--text-mute)"}`, title: a.title,
+        onclick: () => openAssignmentModal(a, () => router()) }, a.title);
+    });
+    grid.appendChild(el("div", { class: "cal-cell" + (isToday ? " today" : "") }, [
+      el("div", { class: "cal-date" }, String(day)),
+      ...events,
+    ]));
+  }
+  viewEl.appendChild(grid);
+
+  // 該月作業清單
+  const monthAssignments = assignments.filter((a) => {
+    if (!a.dueAt) return false;
+    const d = new Date(a.dueAt);
+    return d.getFullYear() === year && d.getMonth() === month;
+  });
+  viewEl.appendChild(el("div", { style: "margin-top:26px" }));
+  viewEl.appendChild(sectionTitle(`${month + 1} 月作業 (${monthAssignments.length})`));
+  if (!monthAssignments.length) {
+    viewEl.appendChild(emptyState("📅", "本月沒有作業", ""));
+  } else {
+    viewEl.appendChild(el("div", { class: "list" },
+      monthAssignments.map((a) => assignmentRow(a, courseMap[a.courseId], () => router()))));
+  }
+}
+
+/* ============================================================
    筆記編輯器（全頁）
    ============================================================ */
 async function renderNoteEditor(id) {
@@ -382,11 +585,32 @@ async function renderNoteEditor(id) {
   const titleInput = el("input", { value: note.title,
     style: "font-size:24px;font-weight:700;border:none;background:transparent;width:100%;padding:4px 0;color:var(--text);outline:none" });
 
+  // 載入全部筆記標題,供 [[雙向連結]] 解析
+  const allNotes = await store.listNotes(null);
+  const titleSet = new Set(allNotes.map((n) => (n.title || "").trim().toLowerCase()));
+  const resolveLink = (t) => ({ exists: titleSet.has(t.trim().toLowerCase()) });
+
   const textarea = el("textarea", { spellcheck: "false" }, note.body);
   const preview = el("div", { class: "editor-preview md" });
-  const updatePreview = () => { preview.innerHTML = renderMarkdown(textarea.value); };
+  const updatePreview = () => { preview.innerHTML = renderMarkdown(textarea.value, { resolveLink }); };
   textarea.addEventListener("input", updatePreview);
   updatePreview();
+
+  // 點擊預覽中的雙向連結:存在則開啟,不存在則詢問是否建立
+  preview.addEventListener("click", async (e) => {
+    const link = e.target.closest(".wikilink");
+    if (!link) return;
+    e.preventDefault();
+    const title = link.dataset.wikilink;
+    const existing = await store.findNoteByTitle(title);
+    if (existing) { go(`#/note/${existing.id}`); return; }
+    const create = await confirmDialog({ title: "建立新筆記",
+      message: `筆記「${title}」尚不存在,要建立並前往編輯嗎?`, confirmText: "建立" });
+    if (create) {
+      const created = await store.saveNote({ title, courseId: note.courseId, body: "" });
+      refreshSidebar(); go(`#/note/${created.id}`);
+    }
+  });
 
   const tagsInput = el("input", { value: (note.tags || []).join(", "), placeholder: "標籤,以逗號分隔" });
   const courseSelect = el("select", {},
@@ -422,6 +646,10 @@ async function renderNoteEditor(id) {
     el("div", { style: "display:flex;gap:8px;align-items:center" }, [
       statusEl,
       el("button", { class: "primary-btn", onclick: save }, "💾 儲存"),
+      el("button", { class: "icon-btn", title: "匯出 Markdown",
+        onclick: () => exportNoteMarkdown({ ...note, title: titleInput.value, body: textarea.value }) }, "⬇"),
+      el("button", { class: "icon-btn", title: "匯出 / 列印 PDF",
+        onclick: () => exportNotePDF({ ...note, title: titleInput.value, body: textarea.value }, course) }, "🖨"),
       el("button", { class: "icon-btn danger", title: "刪除", onclick: () => removeNote(note, true) }, "🗑"),
     ]),
   ]));
@@ -433,7 +661,63 @@ async function renderNoteEditor(id) {
 
   viewEl.appendChild(el("div", { class: "editor-grid" }, [textarea, preview]));
   viewEl.appendChild(el("p", { style: "color:var(--text-mute);font-size:12px;margin-top:10px" },
-    "💡 支援 Markdown:# 標題、**粗體**、清單、`程式碼`、表格、> 引用、- [ ] 待辦。按 Ctrl/⌘ + S 快速儲存。"));
+    "💡 支援 Markdown 與雙向連結 [[筆記標題]]。# 標題、**粗體**、清單、`程式碼`、表格、> 引用、- [ ] 待辦。按 Ctrl/⌘ + S 快速儲存。"));
+
+  // 反向連結區
+  const backlinksBox = el("div", { class: "backlinks" });
+  viewEl.appendChild(backlinksBox);
+  const renderBacklinks = async () => {
+    const links = await store.backlinks(note.title, note.id);
+    backlinksBox.innerHTML = "";
+    backlinksBox.appendChild(el("h3", {}, `🔗 反向連結 (${links.length})`));
+    if (!links.length) {
+      backlinksBox.appendChild(el("p", { style: "color:var(--text-mute);font-size:13px" },
+        "目前沒有其他筆記連結到這篇。在別的筆記中輸入 [[" + note.title + "]] 即可建立連結。"));
+    } else {
+      const courseMap = Object.fromEntries(courses.map((c) => [c.id, c]));
+      backlinksBox.appendChild(el("div", { class: "list" }, links.map((n) => noteRow(n, courseMap[n.courseId]))));
+    }
+  };
+  renderBacklinks();
+}
+
+/* ---- 筆記匯出 ---- */
+function exportNoteMarkdown(note) {
+  const front = `# ${note.title}\n\n`;
+  const blob = new Blob([front + (note.body || "")], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = el("a", { href: url, download: `${safeFileName(note.title)}.md` });
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast("已匯出 Markdown", "success");
+}
+
+function exportNotePDF(note, course) {
+  const html = renderMarkdown(note.body, { resolveLink: () => ({ exists: true }) });
+  const win = window.open("", "_blank");
+  if (!win) { toast("請允許彈出視窗以列印 PDF", "error"); return; }
+  const meta = [course && course.name, store.formatDate(note.updatedAt)].filter(Boolean).join(" · ");
+  win.document.write(`<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><title>${escapeHtml(note.title)}</title>
+    <style>
+      body{font-family:-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;max-width:760px;margin:40px auto;padding:0 24px;color:#1e2433;line-height:1.7}
+      h1{font-size:26px;border-bottom:2px solid #eee;padding-bottom:10px}
+      .meta{color:#888;font-size:13px;margin-bottom:24px}
+      code{background:#f4f4f8;padding:1px 6px;border-radius:5px}
+      pre{background:#f4f4f8;padding:13px;border-radius:8px;overflow:auto}
+      blockquote{border-left:3px solid #5b6cff;padding-left:14px;color:#555;margin-left:0}
+      table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:7px 11px}
+      .wikilink{color:#5b6cff;text-decoration:none}
+      img{max-width:100%}
+    </style></head><body>
+    <h1>${escapeHtml(note.title)}</h1>${meta ? `<div class="meta">${escapeHtml(meta)}</div>` : ""}
+    <div class="md">${html}</div>
+    <script>window.onload=function(){window.print()}<\/script>
+    </body></html>`);
+  win.document.close();
+}
+
+function safeFileName(name) {
+  return (name || "note").replace(/[\\/:*?"<>|]/g, "_").slice(0, 80);
 }
 
 /* ============================================================
@@ -621,6 +905,69 @@ function doImport(file) {
 }
 
 /* ============================================================
+   雲端同步
+   ============================================================ */
+function openSyncModal() {
+  const cfg = sync.getConfig();
+  const urlI = el("input", { value: cfg.url || "", placeholder: "http://127.0.0.1:8000" });
+  const tokenI = el("input", { type: "password", value: cfg.token || "", placeholder: "存取權杖(選填)" });
+  const statusEl = el("div", { style: "font-size:13px;color:var(--text-mute);margin-top:6px;min-height:18px" });
+
+  const saveCfg = () => sync.setConfig({ url: urlI.value.trim(), token: tokenI.value.trim() });
+  const busy = (msg) => { statusEl.textContent = "⏳ " + msg; statusEl.style.color = "var(--text-mute)"; };
+  const ok = (msg) => { statusEl.textContent = "✓ " + msg; statusEl.style.color = "var(--success)"; };
+  const fail = (msg) => { statusEl.textContent = "✕ " + msg; statusEl.style.color = "var(--danger)"; };
+
+  const wrap = (fn, busyMsg) => async () => {
+    saveCfg();
+    try { busy(busyMsg); await fn(); }
+    catch (e) { fail(e.message); toast(e.message, "error"); }
+  };
+
+  const test = wrap(async () => {
+    const info = await sync.testConnection();
+    ok(`連線成功 · 後端現有 ${info.counts ? Object.values(info.counts).reduce((a, b) => a + b, 0) : "?"} 筆資料`);
+  }, "測試連線中…");
+
+  const doPush = wrap(async () => {
+    const r = await sync.push();
+    const total = r.upserted ? Object.values(r.upserted).reduce((a, b) => a + b, 0) : 0;
+    ok(`已上傳,後端更新 ${total} 筆`); toast("已推送至雲端", "success");
+  }, "上傳中…");
+
+  const doPull = wrap(async () => {
+    const r = await sync.pull();
+    ok(`已下載,本地更新 ${r.applied} 筆`); toast("已從雲端拉取", "success");
+    refreshSidebar(); router();
+  }, "下載中…");
+
+  const doSync = wrap(async () => {
+    const r = await sync.syncNow();
+    const up = r.pushed.upserted ? Object.values(r.pushed.upserted).reduce((a, b) => a + b, 0) : 0;
+    ok(`同步完成 · 上傳 ${up} 筆、本地更新 ${r.pulled.applied} 筆`);
+    toast("雙向同步完成", "success"); refreshSidebar(); router();
+  }, "雙向同步中…");
+
+  openModal({
+    title: "☁ 雲端同步",
+    body: [
+      el("p", { style: "color:var(--text-soft);font-size:13px;margin-bottom:14px" },
+        "設定 CourseDeck 後端網址即可跨裝置同步。採後寫優先 (last-write-wins),較新的版本會勝出。"),
+      field("後端網址", urlI),
+      field("存取權杖", tokenI),
+      el("div", { style: "display:flex;gap:8px;flex-wrap:wrap;margin-top:4px" }, [
+        el("button", { class: "btn", onclick: test }, "測試連線"),
+        el("button", { class: "btn", onclick: doPush }, "⬆ 推送"),
+        el("button", { class: "btn", onclick: doPull }, "⬇ 拉取"),
+        el("button", { class: "btn primary", onclick: doSync }, "⇅ 雙向同步"),
+      ]),
+      statusEl,
+    ],
+    footer: [el("button", { class: "btn", onclick: () => { saveCfg(); closeModal(); } }, "完成")],
+  });
+}
+
+/* ============================================================
    主題切換
    ============================================================ */
 function setupTheme() {
@@ -644,6 +991,7 @@ function init() {
     b.addEventListener("click", () => go("#/" + b.dataset.view)));
   document.getElementById("quick-note").addEventListener("click", () => openNoteModal());
   document.getElementById("quick-course").addEventListener("click", () => openCourseModal());
+  document.getElementById("sync-btn").addEventListener("click", openSyncModal);
   document.getElementById("export-btn").addEventListener("click", doExport);
   document.getElementById("import-btn").addEventListener("click", () => document.getElementById("import-file").click());
   document.getElementById("import-file").addEventListener("change", (e) => {

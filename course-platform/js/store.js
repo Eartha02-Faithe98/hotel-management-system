@@ -101,31 +101,112 @@ export async function deleteFile(id) {
   return db.del("files", id);
 }
 
+/* ---------------- Assignments / 行事曆 ---------------- */
+export async function listAssignments(courseId) {
+  const all = courseId
+    ? await db.getByIndex("assignments", "courseId", courseId)
+    : await db.getAll("assignments");
+  return all.sort((a, b) => (a.dueAt || 0) - (b.dueAt || 0));
+}
+
+export async function getAssignment(id) {
+  return db.get("assignments", id);
+}
+
+export async function saveAssignment(data) {
+  const now = Date.now();
+  const record = {
+    id: data.id || db.uid(),
+    courseId: data.courseId || null,
+    title: (data.title || "未命名作業").trim(),
+    dueAt: data.dueAt || null, // timestamp (ms)
+    done: !!data.done,
+    note: (data.note || "").trim(),
+    createdAt: data.createdAt || now,
+    updatedAt: now,
+  };
+  return db.put("assignments", record);
+}
+
+export async function toggleAssignment(id) {
+  const a = await db.get("assignments", id);
+  if (!a) return null;
+  a.done = !a.done;
+  a.updatedAt = Date.now();
+  return db.put("assignments", a);
+}
+
+export async function deleteAssignment(id) {
+  return db.del("assignments", id);
+}
+
+/** 即將到期(未完成、未來 N 天內或已逾期),依到期日排序 */
+export async function upcomingAssignments(days = 14) {
+  const all = await db.getAll("assignments");
+  const limit = Date.now() + days * 86400000;
+  return all
+    .filter((a) => !a.done && a.dueAt && a.dueAt <= limit)
+    .sort((a, b) => a.dueAt - b.dueAt);
+}
+
+/* ---------------- 雙向連結 (wiki-links) ---------------- */
+/** 從筆記內文擷取 [[標題]] 連結目標 */
+export function extractWikiLinks(body = "") {
+  const set = new Set();
+  const re = /\[\[([^\]|]+?)(?:\|[^\]]+)?\]\]/g;
+  let m;
+  while ((m = re.exec(body))) set.add(m[1].trim());
+  return [...set];
+}
+
+/** 找出所有連結到指定筆記標題的其他筆記(反向連結) */
+export async function backlinks(targetTitle, excludeId) {
+  const title = (targetTitle || "").trim().toLowerCase();
+  if (!title) return [];
+  const notes = await db.getAll("notes");
+  return notes.filter((n) =>
+    n.id !== excludeId &&
+    extractWikiLinks(n.body).some((t) => t.toLowerCase() === title));
+}
+
+/** 依標題(不分大小寫)尋找筆記 */
+export async function findNoteByTitle(title) {
+  const t = (title || "").trim().toLowerCase();
+  const notes = await db.getAll("notes");
+  return notes.find((n) => (n.title || "").trim().toLowerCase() === t) || null;
+}
+
 /* ---------------- 統計 ---------------- */
 export async function stats() {
-  const [courses, notes, files] = await Promise.all([
-    db.getAll("courses"), db.getAll("notes"), db.getAll("files"),
+  const [courses, notes, files, assignments] = await Promise.all([
+    db.getAll("courses"), db.getAll("notes"), db.getAll("files"), db.getAll("assignments"),
   ]);
   const totalSize = files.reduce((s, f) => s + (f.size || 0), 0);
+  const pending = assignments.filter((a) => !a.done).length;
   return {
     courses: courses.length,
     notes: notes.length,
     files: files.length,
+    assignments: assignments.length,
+    pending,
     totalSize,
   };
 }
 
-/** 每門課程的筆記與檔案數量，用於側欄與課程卡 */
+/** 每門課程的筆記/檔案/作業數量，用於側欄與課程卡 */
 export async function courseCounts() {
-  const [notes, files] = await Promise.all([db.getAll("notes"), db.getAll("files")]);
+  const [notes, files, assignments] = await Promise.all([
+    db.getAll("notes"), db.getAll("files"), db.getAll("assignments"),
+  ]);
   const map = {};
   const bump = (cid, key) => {
     if (!cid) return;
-    map[cid] = map[cid] || { notes: 0, files: 0 };
+    map[cid] = map[cid] || { notes: 0, files: 0, assignments: 0 };
     map[cid][key]++;
   };
   notes.forEach((n) => bump(n.courseId, "notes"));
   files.forEach((f) => bump(f.courseId, "files"));
+  assignments.forEach((a) => bump(a.courseId, "assignments"));
   return map;
 }
 
@@ -147,16 +228,16 @@ export async function search(query) {
 
 /* ---------------- 匯出 / 匯入 ---------------- */
 export async function exportData() {
-  const [courses, notes, files] = await Promise.all([
-    db.getAll("courses"), db.getAll("notes"), db.getAll("files"),
+  const [courses, notes, files, assignments] = await Promise.all([
+    db.getAll("courses"), db.getAll("notes"), db.getAll("files"), db.getAll("assignments"),
   ]);
   // 將檔案 blob 轉成 base64 以便序列化
   const fileRecords = await Promise.all(files.map(async (f) => ({
     ...f, blob: undefined, data: await blobToBase64(f.blob),
   })));
   return {
-    app: "CourseDeck", version: 1, exportedAt: new Date().toISOString(),
-    courses, notes, files: fileRecords,
+    app: "CourseDeck", version: 2, exportedAt: new Date().toISOString(),
+    courses, notes, files: fileRecords, assignments,
   };
 }
 
@@ -166,11 +247,12 @@ export async function importData(payload, { merge = true } = {}) {
   }
   if (!merge) {
     await Promise.all([
-      clearStore("courses"), clearStore("notes"), clearStore("files"),
+      clearStore("courses"), clearStore("notes"), clearStore("files"), clearStore("assignments"),
     ]);
   }
   for (const c of payload.courses || []) await db.put("courses", c);
   for (const n of payload.notes || []) await db.put("notes", n);
+  for (const a of payload.assignments || []) await db.put("assignments", a);
   for (const f of payload.files || []) {
     const blob = f.data ? base64ToBlob(f.data, f.type) : f.blob;
     await db.put("files", { ...f, data: undefined, blob });
@@ -179,12 +261,44 @@ export async function importData(payload, { merge = true } = {}) {
     courses: (payload.courses || []).length,
     notes: (payload.notes || []).length,
     files: (payload.files || []).length,
+    assignments: (payload.assignments || []).length,
   };
 }
 
 async function clearStore(name) {
   const all = await db.getAll(name);
   await Promise.all(all.map((r) => db.del(name, r.id)));
+}
+
+/** 後設時間戳:筆記/課程/作業用 updatedAt,檔案用 uploadedAt */
+function stamp(r) { return r.updatedAt || r.uploadedAt || r.createdAt || 0; }
+
+/**
+ * 以「後寫優先 (last-write-wins)」合併匯入資料,用於雲端同步拉取。
+ * 僅在遠端記錄較新或本地不存在時才覆寫本地。
+ * 回傳實際套用(新增/更新)的筆數。
+ */
+export async function mergeImport(payload) {
+  if (!payload || payload.app !== "CourseDeck") {
+    throw new Error("資料格式不符。");
+  }
+  let applied = 0;
+  const mergeStore = async (name, records, hydrate) => {
+    for (const incoming of records || []) {
+      const local = await db.get(name, incoming.id);
+      if (!local || stamp(incoming) > stamp(local)) {
+        await db.put(name, hydrate ? hydrate(incoming) : incoming);
+        applied++;
+      }
+    }
+  };
+  await mergeStore("courses", payload.courses);
+  await mergeStore("notes", payload.notes);
+  await mergeStore("assignments", payload.assignments);
+  await mergeStore("files", payload.files, (f) => ({
+    ...f, data: undefined, blob: f.data ? base64ToBlob(f.data, f.type) : f.blob,
+  }));
+  return applied;
 }
 
 /* ---------------- 工具函式 ---------------- */

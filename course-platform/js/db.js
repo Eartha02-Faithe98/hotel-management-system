@@ -5,7 +5,7 @@
    ============================================================ */
 
 const DB_NAME = "coursedeck";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 let _db = null;
 
@@ -26,6 +26,12 @@ function open() {
       if (!db.objectStoreNames.contains("files")) {
         const s = db.createObjectStore("files", { keyPath: "id" });
         s.createIndex("courseId", "courseId", { unique: false });
+      }
+      // v2: 作業 / 行事曆事件
+      if (!db.objectStoreNames.contains("assignments")) {
+        const s = db.createObjectStore("assignments", { keyPath: "id" });
+        s.createIndex("courseId", "courseId", { unique: false });
+        s.createIndex("dueAt", "dueAt", { unique: false });
       }
     };
     req.onsuccess = () => { _db = req.result; resolve(_db); };
